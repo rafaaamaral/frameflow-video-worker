@@ -4,7 +4,7 @@ namespace FrameFlow.Worker.Application.Interfaces;
 
 public interface IProcessamentoVideoService
 {
-    Task<ResultadoExtracaoFrames> ProcessarAsync(
+    Task<ResultadoProcessamentoVideo> ProcessarAsync(
         ProcessamentoVideoSolicitado evento,
         CancellationToken cancellationToken);
 }

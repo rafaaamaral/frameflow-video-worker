@@ -47,6 +47,7 @@ public static class InfrastructureServiceRegistration
 
         services.AddSingleton<IStorageService, S3StorageService>();
         services.AddSingleton<IExtratorFramesService, FFmpegExtratorFramesService>();
+        services.AddSingleton<ICompactadorFramesService, ZipCompactadorFramesService>();
         services.AddSingleton<IProcessamentoVideoService, ProcessamentoVideoService>();
 
         services.AddHostedService<RabbitMqVideoConsumer>();

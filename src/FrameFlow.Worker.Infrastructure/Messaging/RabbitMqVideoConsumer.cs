@@ -126,7 +126,6 @@ public sealed class RabbitMqVideoConsumer : BackgroundService
             switch (resultado)
             {
                 case ResultadoMensagem.Sucesso:
-                    // TODO H11: o ACK deve ocorrer somente após a persistência do ZIP. Nesta etapa é provisório (validação da H10).
                     await channel.BasicAckAsync(ea.DeliveryTag, false, stoppingToken);
                     break;
 
@@ -173,40 +172,24 @@ public sealed class RabbitMqVideoConsumer : BackgroundService
             var resultado = await servico.ProcessarAsync(evento, cancellationToken);
 
             _logger.LogInformation(
-                "Vídeo processado. EventId={EventId} VideoUniqueCode={VideoUniqueCode} DuracaoMs={DuracaoMs} TotalFrames={TotalFrames}",
-                evento.EventId, evento.VideoUniqueCode, cronometro.ElapsedMilliseconds, resultado.ArquivosFrames.Count);
+                "Vídeo processado com sucesso. EventId={EventId} VideoUniqueCode={VideoUniqueCode} StorageKeyZip={StorageKeyZip} TotalFrames={TotalFrames} TamanhoZipBytes={TamanhoZipBytes} DuracaoMs={DuracaoMs}",
+                evento.EventId, evento.VideoUniqueCode, resultado.StorageKeyZip, resultado.TotalFrames, resultado.TamanhoZipBytes, cronometro.ElapsedMilliseconds);
 
-            LimparDiretorio(resultado.DiretorioTemporario, evento);
             return ResultadoMensagem.Sucesso;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            _logger.LogWarning(
-                "Processamento interrompido pelo encerramento do Host; a mensagem será reentregue. EventId={EventId} VideoUniqueCode={VideoUniqueCode}",
+            _logger.LogWarning("Processamento cancelado. EventId={EventId} VideoUniqueCode={VideoUniqueCode}",
                 evento.EventId, evento.VideoUniqueCode);
             return ResultadoMensagem.Reentregar;
         }
         catch (Exception ex)
         {
+            cronometro.Stop();
             _logger.LogError(ex,
-                "Mensagem rejeitada. EventId={EventId} VideoUniqueCode={VideoUniqueCode} DuracaoMs={DuracaoMs}",
+                "Falha no processamento do vídeo. EventId={EventId} VideoUniqueCode={VideoUniqueCode} DuracaoMs={DuracaoMs}",
                 evento.EventId, evento.VideoUniqueCode, cronometro.ElapsedMilliseconds);
             return ResultadoMensagem.Rejeitar;
-        }
-    }
-
-    private void LimparDiretorio(string diretorio, ProcessamentoVideoSolicitado evento)
-    {
-        try
-        {
-            if (Directory.Exists(diretorio))
-                Directory.Delete(diretorio, recursive: true);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex,
-                "Falha ao limpar diretório temporário. EventId={EventId} VideoUniqueCode={VideoUniqueCode}",
-                evento.EventId, evento.VideoUniqueCode);
         }
     }
 
