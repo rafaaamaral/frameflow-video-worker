@@ -8,6 +8,8 @@ namespace FrameFlow.Worker.Infrastructure.Storage;
 
 public sealed class S3StorageService : IStorageService
 {
+    private const int TamanhoBlocoLeitura = 81920;
+
     private readonly IAmazonS3 _s3;
     private readonly StorageOptions _options;
     private readonly ILogger<S3StorageService> _logger;
@@ -38,9 +40,9 @@ public sealed class S3StorageService : IStorageService
             await using var origem = response.ResponseStream;
             await using var destino = new FileStream(
                 caminhoArquivoDestino, FileMode.Create, FileAccess.Write, FileShare.None,
-                bufferSize: 81920, useAsync: true);
+                bufferSize: TamanhoBlocoLeitura, useAsync: true);
 
-            await origem.CopyToAsync(destino, 81920, linkedCts.Token);
+            await origem.CopyToAsync(destino, TamanhoBlocoLeitura, linkedCts.Token);
             await destino.FlushAsync(linkedCts.Token);
 
             _logger.LogInformation("Download concluído. Bucket={Bucket} StorageKey={StorageKey}",
@@ -64,7 +66,59 @@ public sealed class S3StorageService : IStorageService
         }
     }
 
-    private void RemoverArquivoParcial(string caminho)
+    public async Task EnviarZipAsync(string storageKey, string caminhoArquivoZip, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(storageKey);
+        ArgumentException.ThrowIfNullOrWhiteSpace(caminhoArquivoZip);
+
+        if (!File.Exists(caminhoArquivoZip))
+            throw new FileNotFoundException("Arquivo ZIP não encontrado.", caminhoArquivoZip);
+
+        var infoArquivo = new FileInfo(caminhoArquivoZip);
+        if (infoArquivo.Length == 0)
+            throw new InvalidOperationException("Arquivo ZIP vazio.");
+
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(_options.TimeoutSegundos));
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
+        _logger.LogInformation("Iniciando upload do ZIP. Bucket={Bucket} StorageKey={StorageKey} TamanhoBytes={TamanhoBytes}",
+            _options.BucketProcessado, storageKey, infoArquivo.Length);
+
+        try
+        {
+            await using var fileStream = new FileStream(
+                caminhoArquivoZip, FileMode.Open, FileAccess.Read, FileShare.Read, TamanhoBlocoLeitura, useAsync: true);
+
+            var request = new PutObjectRequest
+            {
+                BucketName = _options.BucketProcessado,
+                Key = storageKey,
+                InputStream = fileStream,
+                ContentType = "application/zip"
+            };
+
+            await _s3.PutObjectAsync(request, linkedCts.Token);
+
+            _logger.LogInformation("Upload concluído. Bucket={Bucket} StorageKey={StorageKey} TamanhoBytes={TamanhoBytes}",
+                _options.BucketProcessado, storageKey, infoArquivo.Length);
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException && timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogError("Timeout no upload. Bucket={Bucket} StorageKey={StorageKey}",
+                    _options.BucketProcessado, storageKey);
+                throw new TimeoutException(
+                    $"Timeout de {_options.TimeoutSegundos}s excedido no upload do storage.", ex);
+            }
+
+            _logger.LogError(ex, "Falha no upload. Bucket={Bucket} StorageKey={StorageKey}",
+                _options.BucketProcessado, storageKey);
+            throw;
+        }
+    }
+
+    private static void RemoverArquivoParcial(string caminho)
     {
         try
         {
@@ -73,7 +127,7 @@ public sealed class S3StorageService : IStorageService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Falha ao remover arquivo parcial.");
+            // Falha de limpeza não mascarada: exceção original é relançada
         }
     }
 }

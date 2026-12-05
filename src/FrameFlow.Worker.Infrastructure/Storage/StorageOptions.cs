@@ -6,6 +6,8 @@ public sealed class StorageOptions
 
     public string BucketOriginal { get; set; } = "videos-original";
 
+    public string BucketProcessado { get; set; } = "videos-processed";
+
     public string Region { get; set; } = "us-east-1";
 
     public string? ServiceUrl { get; set; }
@@ -25,6 +27,8 @@ public sealed class StorageOptions
         erro = null;
         if (string.IsNullOrWhiteSpace(o.BucketOriginal))
             erro = "Storage:BucketOriginal é obrigatório.";
+        else if (string.IsNullOrWhiteSpace(o.BucketProcessado))
+            erro = "Storage:BucketProcessado é obrigatório.";
         else if (string.IsNullOrWhiteSpace(o.Region))
             erro = "Storage:Region é obrigatório.";
         else if (o.TimeoutSegundos <= 0)
