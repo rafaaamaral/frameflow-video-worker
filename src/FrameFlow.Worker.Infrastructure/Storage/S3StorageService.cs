@@ -125,7 +125,7 @@ public sealed class S3StorageService : IStorageService
             if (File.Exists(caminho))
                 File.Delete(caminho);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             // Falha de limpeza não mascarada: exceção original é relançada
         }

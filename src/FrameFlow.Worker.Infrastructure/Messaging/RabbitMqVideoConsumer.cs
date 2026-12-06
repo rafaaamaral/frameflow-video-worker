@@ -16,8 +16,11 @@ public enum ResultadoMensagem
     /// <summary>Processada com sucesso: ACK.</summary>
     Sucesso,
 
-    /// <summary>Mensagem inválida ou falha de processamento: NACK sem requeue.</summary>
+    /// <summary>Mensagem inválida ou versão não suportada: NACK sem requeue.</summary>
     Rejeitar,
+
+    /// <summary>Falha transitória (ex.: falha ao publicar eventos): NACK com requeue.</summary>
+    Reenfileirar,
 
     /// <summary>Encerramento do Host: sem ACK/NACK, para permitir a reentrega.</summary>
     Reentregar
@@ -29,15 +32,18 @@ public sealed class RabbitMqVideoConsumer : BackgroundService
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly RabbitMqOptions _options;
+    private readonly IEventPublisher _eventPublisher;
     private readonly ILogger<RabbitMqVideoConsumer> _logger;
 
     public RabbitMqVideoConsumer(
         IServiceScopeFactory scopeFactory,
         IOptions<RabbitMqOptions> options,
+        IEventPublisher eventPublisher,
         ILogger<RabbitMqVideoConsumer> logger)
     {
         _scopeFactory = scopeFactory;
         _options = options.Value;
+        _eventPublisher = eventPublisher;
         _logger = logger;
     }
 
@@ -134,6 +140,10 @@ public sealed class RabbitMqVideoConsumer : BackgroundService
                     await channel.BasicNackAsync(ea.DeliveryTag, false, requeue: false, stoppingToken);
                     break;
 
+                case ResultadoMensagem.Reenfileirar:
+                    await channel.BasicNackAsync(ea.DeliveryTag, false, requeue: true, stoppingToken);
+                    break;
+
                 case ResultadoMensagem.Reentregar:
                     break;
             }
@@ -163,19 +173,45 @@ public sealed class RabbitMqVideoConsumer : BackgroundService
             return ResultadoMensagem.Rejeitar;
         }
 
+        if (evento.EventVersion != ProcessamentoVideoIniciado.VersaoAtual)
+        {
+            _logger.LogError("Mensagem rejeitada: EventVersion {EventVersion} não suportada.", evento.EventVersion);
+            return ResultadoMensagem.Rejeitar;
+        }
+
         var cronometro = Stopwatch.StartNew();
+        var eventoIniciado = new ProcessamentoVideoIniciado(
+            EventId: Guid.NewGuid(),
+            EventVersion: ProcessamentoVideoIniciado.VersaoAtual,
+            VideoUniqueCode: evento.VideoUniqueCode,
+            UsuarioUniqueCode: evento.UsuarioUniqueCode,
+            DataOcorrencia: DateTime.UtcNow);
+
+        try
+        {
+            await _eventPublisher.PublishAsync(eventoIniciado, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Publicação do evento de início cancelada. EventId={EventId} VideoUniqueCode={VideoUniqueCode}",
+                evento.EventId, evento.VideoUniqueCode);
+            return ResultadoMensagem.Reentregar;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex,
+                "Falha ao publicar evento de início. EventId={EventId} VideoUniqueCode={VideoUniqueCode}",
+                evento.EventId, evento.VideoUniqueCode);
+            return ResultadoMensagem.Reenfileirar;
+        }
+
+        ResultadoProcessamentoVideo resultado;
         try
         {
             await using var escopo = _scopeFactory.CreateAsyncScope();
             var servico = escopo.ServiceProvider.GetRequiredService<IProcessamentoVideoService>();
 
-            var resultado = await servico.ProcessarAsync(evento, cancellationToken);
-
-            _logger.LogInformation(
-                "Vídeo processado com sucesso. EventId={EventId} VideoUniqueCode={VideoUniqueCode} StorageKeyZip={StorageKeyZip} TotalFrames={TotalFrames} TamanhoZipBytes={TamanhoZipBytes} DuracaoMs={DuracaoMs}",
-                evento.EventId, evento.VideoUniqueCode, resultado.StorageKeyZip, resultado.TotalFrames, resultado.TamanhoZipBytes, cronometro.ElapsedMilliseconds);
-
-            return ResultadoMensagem.Sucesso;
+            resultado = await servico.ProcessarAsync(evento, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -185,12 +221,71 @@ public sealed class RabbitMqVideoConsumer : BackgroundService
         }
         catch (Exception ex)
         {
-            cronometro.Stop();
             _logger.LogError(ex,
                 "Falha no processamento do vídeo. EventId={EventId} VideoUniqueCode={VideoUniqueCode} DuracaoMs={DuracaoMs}",
                 evento.EventId, evento.VideoUniqueCode, cronometro.ElapsedMilliseconds);
-            return ResultadoMensagem.Rejeitar;
+
+            var eventoFalhou = new ProcessamentoVideoFalhou(
+                EventId: Guid.NewGuid(),
+                EventVersion: ProcessamentoVideoFalhou.VersaoAtual,
+                VideoUniqueCode: evento.VideoUniqueCode,
+                UsuarioUniqueCode: evento.UsuarioUniqueCode,
+                DataOcorrencia: DateTime.UtcNow,
+                CodigoErro: "PROCESSAMENTO_FALHOU",
+                MensagemErro: "Não foi possível processar o vídeo.");
+
+            try
+            {
+                await _eventPublisher.PublishAsync(eventoFalhou, cancellationToken);
+                return ResultadoMensagem.Sucesso;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning("Publicação de evento de falha cancelada pelo encerramento do host.");
+                return ResultadoMensagem.Reentregar;
+            }
+            catch (Exception pubEx)
+            {
+                _logger.LogError(pubEx,
+                    "Falha ao publicar evento de falha de processamento. EventId={EventId} VideoUniqueCode={VideoUniqueCode}",
+                    evento.EventId, evento.VideoUniqueCode);
+                return ResultadoMensagem.Reenfileirar;
+            }
         }
+
+        var eventoConcluido = new ProcessamentoVideoConcluido(
+            EventId: Guid.NewGuid(),
+            EventVersion: ProcessamentoVideoConcluido.VersaoAtual,
+            VideoUniqueCode: evento.VideoUniqueCode,
+            UsuarioUniqueCode: evento.UsuarioUniqueCode,
+            DataOcorrencia: DateTime.UtcNow,
+            StorageKeyZip: resultado.StorageKeyZip,
+            TotalFrames: resultado.TotalFrames,
+            TamanhoZipBytes: resultado.TamanhoZipBytes);
+
+        try
+        {
+            await _eventPublisher.PublishAsync(eventoConcluido, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Publicação do evento de conclusão cancelada. EventId={EventId} VideoUniqueCode={VideoUniqueCode}",
+                evento.EventId, evento.VideoUniqueCode);
+            return ResultadoMensagem.Reentregar;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex,
+                "Falha ao publicar evento de conclusão. EventId={EventId} VideoUniqueCode={VideoUniqueCode}",
+                evento.EventId, evento.VideoUniqueCode);
+            return ResultadoMensagem.Reenfileirar;
+        }
+
+        _logger.LogInformation(
+            "Vídeo processado com sucesso. EventId={EventId} VideoUniqueCode={VideoUniqueCode} StorageKeyZip={StorageKeyZip} TotalFrames={TotalFrames} TamanhoZipBytes={TamanhoZipBytes} DuracaoMs={DuracaoMs}",
+            evento.EventId, evento.VideoUniqueCode, resultado.StorageKeyZip, resultado.TotalFrames, resultado.TamanhoZipBytes, cronometro.ElapsedMilliseconds);
+
+        return ResultadoMensagem.Sucesso;
     }
 
     private async Task LiberarAsync(IChannel? channel, IConnection? connection)
