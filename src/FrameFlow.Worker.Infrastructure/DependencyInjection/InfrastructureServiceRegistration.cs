@@ -8,7 +8,9 @@ using FrameFlow.Worker.Infrastructure.Storage;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using RabbitMQ.Client;
 
 namespace FrameFlow.Worker.Infrastructure.DependencyInjection;
 
@@ -42,6 +44,10 @@ public static class InfrastructureServiceRegistration
                 "Configuração de RabbitMq inválida: com Enabled=true, informe host, porta, virtual host, exchange, queue, routing key, PrefetchCount, RetryIntervalSeconds, UserName e Password.")
             .ValidateOnStart();
 
+        services.AddOptions<PublisherOptions>()
+            .Bind(configuration.GetSection(PublisherOptions.SecaoConfiguracao))
+            .ValidateOnStart();
+
         services.AddSingleton<IAmazonS3>(sp =>
             S3ClientFactory.Criar(sp.GetRequiredService<IOptions<StorageOptions>>().Value));
 
@@ -50,8 +56,33 @@ public static class InfrastructureServiceRegistration
         services.AddSingleton<ICompactadorFramesService, ZipCompactadorFramesService>();
         services.AddSingleton<IProcessamentoVideoService, ProcessamentoVideoService>();
 
+        services.AddSingleton<IEventPublisher>(sp =>
+            new RabbitMqEventPublisher(
+                (ct) => CreateRabbitMqConnectionAsync(sp.GetRequiredService<IOptions<RabbitMqOptions>>().Value, ct),
+                sp.GetRequiredService<IOptions<RabbitMqOptions>>(),
+                sp.GetRequiredService<IOptions<PublisherOptions>>(),
+                sp.GetRequiredService<ILogger<RabbitMqEventPublisher>>()));
+
         services.AddHostedService<RabbitMqVideoConsumer>();
 
         return services;
+    }
+
+    private static async Task<IConnection> CreateRabbitMqConnectionAsync(RabbitMqOptions options, CancellationToken cancellationToken)
+    {
+        var factory = new ConnectionFactory
+        {
+            HostName = options.HostName,
+            Port = options.Port,
+            VirtualHost = options.VirtualHost,
+            UserName = options.UserName ?? string.Empty,
+            Password = options.Password ?? string.Empty,
+            AutomaticRecoveryEnabled = true,
+            TopologyRecoveryEnabled = true,
+            NetworkRecoveryInterval = TimeSpan.FromSeconds(options.RetryIntervalSeconds),
+            ConsumerDispatchConcurrency = 1
+        };
+
+        return await factory.CreateConnectionAsync(cancellationToken);
     }
 }
